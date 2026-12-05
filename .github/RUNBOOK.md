@@ -5,9 +5,9 @@ What lives here:
 | Piece | What it does |
 |---|---|
 | `workflows/auto-pr.yml` | A push to `feature/**` opens a PR to `main` (if one isn't already open) |
-| `workflows/ci.yml` | On a PR to `main`: `version-check`, `test`, `library-install`. On a push to `main`: the same, then `tag-release` |
+| `workflows/ci.yml` | On a PR to `main`: `version-check`, `test`, `library-install`. On a push to `main`: `test`, `library-install`, then `tag-release`, and, when the tag is new and `PYPI_PUBLISH` is set, `build`, `publish-testpypi` and `publish-pypi`. Run by hand on `main`: the tests and the publish jobs, without tagging |
 | `actions/version-check` | Fails a PR that changed `src/`, `pyproject.toml` without bumping `version` in `pyproject.toml`, or that bumps it without changing `CHANGELOG.md` |
-| `actions/tag-package` | Tags `main` as `dlkit-v<version>` once, if that tag doesn't exist |
+| `actions/tag-package` | Tags `main` as `torchstack64-v<version>` once, if that tag doesn't exist, and says whether it created it |
 | `setup/bootstrap.sh` | One-time: pushes `.secrets.env` as repo secrets, applies `branch-protection.json` |
 
 `.secrets.env` is gitignored - never commit it.
@@ -46,7 +46,7 @@ In **Git Bash** (in PowerShell, `bash` resolves to the WSL launcher, where `gh` 
    ```bash
    git switch -c feature/dev                                       # if you are not on it yet
    git add .
-   git ls-files | grep -E "secrets\.env$|\.venv|egg-info|\.coverage"   # MUST be empty
+   git ls-files | grep -E "secrets\.env$|\.venv|egg-info|\.coverage|^local/"   # MUST be empty
    git commit -m "feat: <what>"
    git push -u origin feature/dev
    ```
@@ -55,12 +55,35 @@ In **Git Bash** (in PowerShell, `bash` resolves to the WSL launcher, where `gh` 
 
 6. **Merge** (merge commit), then `git switch main && git pull && git switch feature/dev && git merge main`.
 
-## Later work
+## Publishing to PyPI
 
-Keep committing on `feature/dev`: each push opens a PR, or updates the one that is open. When a
-piece of work deserves its own PR, `git switch -c feature/<subject>` from `main` works the same
-way. A PR that touches the package bumps `version` in `pyproject.toml`, the only
-source of the version, and adds that version's section to `CHANGELOG.md`.
+The publish jobs use PyPI's **trusted publishing**: no token is stored anywhere; PyPI trusts runs of
+`ci.yml` in this repository, in a named GitHub environment. They run only after `tag-release` created
+a new tag, and only when the repository variable `PYPI_PUBLISH` is set:
+
+| `PYPI_PUBLISH` | What a merge that bumps the version does |
+|---|---|
+| unset | tags the version, publishes nothing |
+| `testpypi` | tags, then uploads to TestPyPI |
+| `pypi` | tags, uploads to TestPyPI, then to PyPI |
+
+One-time setup, once per index (TestPyPI and PyPI are separate sites with separate accounts):
+
+1. On the index, **Your account → Publishing → Add a pending publisher**: project `torchstack64`,
+   owner and repository of this repo, workflow `ci.yml`, environment `testpypi` (on TestPyPI) or
+   `pypi` (on PyPI).
+2. On GitHub, **Settings → Environments**: create `testpypi` and `pypi` (a required reviewer on
+   `pypi` makes every real release wait for a click).
+3. **Settings → Secrets and variables → Actions → Variables**: `PYPI_PUBLISH` = `testpypi`, and
+   `pypi` once a TestPyPI upload went through.
+
+A published version can never be uploaded again, which is why `skip-existing` is on: a merge that
+changes only documentation reaches the publish jobs with a version that is already there.
+
+**A version merged before publishing was set up** is tagged but not published, because the publish jobs
+follow only the merge that creates the tag. Publish it by hand: **Actions → CI → Run workflow** on
+`main` (or `gh workflow run ci.yml --ref main`). It runs the tests, then builds and uploads the version
+in `pyproject.toml`, and tags nothing.
 
 ## If a job is added to `ci.yml`
 
@@ -68,9 +91,10 @@ Its id goes into `required_status_checks.contexts` in `setup/branch-protection.j
 with step 3; without that it runs but blocks nothing. If it must pass before a
 release, it goes into the `needs` of `tag-release` too. The `Makefile` gets the same
 command, so `make check` and the CI stay one claim, and the `workflows/ci.yml` row of the table at
-the top gets the job's name.
+the top gets the job's name. The publish jobs are the exception: they run only after a merge, never
+in a PR, so a required check on them would block every PR forever.
 
 ## If a job in `ci.yml` is renamed
 
 `setup/branch-protection.json` › `required_status_checks.contexts` has to match the job ids, and
-be re-applied with step 3.
+be re-applied with step 3. Renaming `ci.yml` itself breaks the trusted publishers: they name the file.

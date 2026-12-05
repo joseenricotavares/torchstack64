@@ -11,5 +11,6 @@ __pycache__/
 build/
 dist/
 
-# Secrets: .github/setup/bootstrap.sh pushes them to GitHub; they are never committed.
 .github/.secrets.env
+local/
+mlruns/
