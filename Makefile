@@ -8,7 +8,7 @@ lint:
 	ruff format --check .
 
 types:
-	mypy src/dlkit
+	mypy src/torchstack64
 
 test:
-	pytest --cov=dlkit --cov-report=term-missing --cov-fail-under=80
+	pytest --cov=torchstack64 --cov-report=term-missing --cov-fail-under=80

@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   version-check:
@@ -17,7 +18,7 @@ jobs:
 
       - uses: ./.github/actions/version-check
         with:
-          package-name: dlkit
+          package-name: torchstack64
           package-dir: .
           base-sha: ${{ github.event.pull_request.base.sha }}
           also: ""
@@ -36,7 +37,8 @@ jobs:
           python -m venv .venv
           source .venv/bin/activate
           pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[all,dev]"
 
       - name: Lint
         run: |
@@ -47,12 +49,12 @@ jobs:
       - name: Type check
         run: |
           source .venv/bin/activate
-          mypy src/dlkit
+          mypy src/torchstack64
 
       - name: Test with coverage
         run: |
           source .venv/bin/activate
-          pytest --cov=dlkit --cov-report=term-missing --cov-fail-under=80
+          pytest --cov=torchstack64 --cov-report=term-missing --cov-fail-under=80
 
   # What a wheel actually ships: `pip install -e .` reads everything straight from src/.
   library-install:
@@ -71,11 +73,35 @@ jobs:
           pip install --upgrade pip
           pip install .
 
-      - name: The installed package imports
+      - name: The contract imports without PyTorch, its warnings show unconfigured, and the package carries its data files
         run: |
           source .venv/bin/activate
           cd "$(mktemp -d)"
-          python -c "import dlkit; print(dlkit.__version__)"
+          python - <<'EOF'
+          import contextlib
+          import importlib.resources
+          import io
+          import logging
+          import sys
+
+          import torchstack64
+          import torchstack64.artifacts, torchstack64.core, torchstack64.metrics
+
+          heavy = sorted(n for n in sys.modules if n.split(".")[0] in {"torch", "sklearn", "mlflow", "numpy"})
+          assert not heavy, heavy
+          assert importlib.resources.files("torchstack64").joinpath("py.typed").is_file()
+          try:
+              import torchstack64.training
+          except ImportError as error:
+              assert "torchstack64[training]" in str(error), error
+          else:
+              raise AssertionError("torchstack64.training imported without PyTorch installed")
+          shown = io.StringIO()
+          with contextlib.redirect_stderr(shown):  # nothing configured logging in this process
+              logging.getLogger("torchstack64.artifacts").warning("a library warning")
+          assert "WARNING torchstack64.artifacts: a library warning" in shown.getvalue(), shown.getvalue()
+          print(torchstack64.__version__)
+          EOF
 
   tag-release:
     runs-on: ubuntu-latest
@@ -83,6 +109,8 @@ jobs:
     needs: [test, library-install]
     permissions:
       contents: write
+    outputs:
+      created: ${{ steps.tag.outputs.created }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -94,5 +122,65 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - uses: ./.github/actions/tag-package
+        id: tag
         with:
           package-dir: .
+          
+  build:
+    runs-on: ubuntu-latest
+    needs: [test, library-install, tag-release]
+    if: >-
+      always() && vars.PYPI_PUBLISH != '' &&
+      needs.test.result == 'success' && needs.library-install.result == 'success' &&
+      ((github.event_name == 'push' && needs.tag-release.outputs.created == 'true') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build the sdist and the wheel
+        run: |
+          pip install build
+          python -m build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-testpypi:
+    runs-on: ubuntu-latest
+    needs: [build]
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  publish-pypi:
+    runs-on: ubuntu-latest
+    needs: [publish-testpypi]
+    if: vars.PYPI_PUBLISH == 'pypi'
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

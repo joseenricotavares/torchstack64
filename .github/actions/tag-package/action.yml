@@ -10,10 +10,19 @@ inputs:
     required: false
     default: "{name}-v{version}"
 
+outputs:
+  created:
+    description: '"true" when this run created the tag (a new version), "false" when it already existed.'
+    value: ${{ steps.tag.outputs.created }}
+  tag:
+    description: The tag's name.
+    value: ${{ steps.tag.outputs.tag }}
+
 runs:
   using: composite
   steps:
     - name: Tag if needed
+      id: tag
       shell: bash
       run: |
         set -euo pipefail
@@ -23,11 +32,14 @@ runs:
         version=$(grep -m1 '^version = ' "$DIR/pyproject.toml" | sed -E 's/version = "(.*)"/\1/')
         tag="${FORMAT//\{name\}/$name}"
         tag="${tag//\{version\}/$version}"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
         if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
           echo "OK: $tag already exists, skipping."
+          echo "created=false" >> "$GITHUB_OUTPUT"
         else
           git tag -a "$tag" -m "$tag"
           git push origin "$tag"
           echo "Created and pushed tag $tag"
+          echo "created=true" >> "$GITHUB_OUTPUT"
         fi
