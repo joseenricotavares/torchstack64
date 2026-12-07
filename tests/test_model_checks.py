@@ -110,7 +110,8 @@ def test_a_healthy_network_shows_nothing_but_an_info_summary(caplog) -> None:
     assert checks.report.ok and not checks.report.warnings
     assert records(caplog, logging.WARNING) == []
     (summary,) = records(caplog, logging.INFO)
-    assert summary.startswith("model checks passed in ") and "left out" not in summary
+    assert summary.startswith("model checks passed in ")
+    assert "left out" not in summary and "whole" not in summary and "float32" not in summary
     assert checks.seconds is not None and checks.seconds > 0
 
 
@@ -192,6 +193,50 @@ def test_the_batch_is_cut_to_rows_and_the_long_batch_is_untouched() -> None:
     checks = ModelChecks(rows=16)
     fit(healthy(), checks)
     assert checks.report.info["batch size"] == 16
+
+
+def test_a_batch_the_cut_cannot_be_sure_of_is_checked_whole_and_the_summary_says_so(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="torchstack64")
+    x, y = separable()
+    ids = [f"post-{n}" for n in range(192)]
+    batches = [(x[i : i + 64], y[i : i + 64], ids[i : i + 64]) for i in range(0, 192, 64)]
+    checks = ModelChecks()
+    torch.manual_seed(0)
+    Trainer(healthy(), OwnTask(), FitConfig(epochs=1, seed=0), [checks]).fit(batches)
+    assert checks.report.ok and checks.report.info["batch size"] == 64
+    (summary,) = records(caplog, logging.INFO)
+    assert summary.startswith("model checks passed in ") and "the batch was checked whole" in summary
+
+
+class Precisions(OwnTask):
+    """`OwnTask`, noting the type each training step runs in under autocast (`None` without it)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[torch.dtype | None] = []
+
+    def training_step(self, model, batch, ctx):
+        self.seen.append(torch.get_autocast_dtype("cpu") if torch.is_autocast_enabled("cpu") else None)
+        return super().training_step(model, batch, ctx)
+
+
+@pytest.mark.parametrize(
+    ("precision", "fit_in", "checked_in"),
+    [("bf16", torch.bfloat16, torch.bfloat16), ("fp16", torch.float16, None)],
+)
+def test_the_steps_are_checked_in_the_fit_s_precision_and_float16_in_float32(
+    caplog, precision, fit_in, checked_in
+) -> None:
+    caplog.set_level(logging.INFO, logger="torchstack64")
+    steps = Precisions()
+    checks = ModelChecks()
+    torch.manual_seed(0)
+    Trainer(healthy(), steps, FitConfig(epochs=1, seed=0, precision=precision), [checks]).fit(*loaders())
+    checked, fitted = steps.seen[:-3], steps.seen[-3:]  # the fit's own steps: three batches
+    assert checked and set(checked) == {checked_in} and set(fitted) == {fit_in}
+    assert checks.report.ok
+    (summary,) = records(caplog, logging.INFO) + records(caplog, logging.WARNING)
+    assert ("checked in float32" in summary) == (precision == "fp16")
 
 
 # -- any task ------------------------------------------------------------------------------------------------
@@ -369,6 +414,36 @@ def test_first_rows_keeps_the_structure_and_leaves_a_short_batch_alone() -> None
     )
     short = (torch.zeros(3, 2), [torch.ones(3)])
     assert _first_rows(short, 4) is short
+
+    @dataclass
+    class Batch:
+        inputs: torch.Tensor
+        mask: torch.Tensor | None = None
+
+    cut = _first_rows(Batch(torch.zeros(10, 2)), 4)
+    assert isinstance(cut, Batch) and cut.inputs.shape == (4, 2) and cut.mask is None
+
+
+def test_first_rows_leaves_whole_what_it_cannot_be_sure_of_and_follows_the_batch_dimension() -> None:
+    graph = {
+        "x": torch.randn(100, 8),
+        "edge_index": torch.randint(0, 100, (2, 300)),
+        "batch": torch.arange(100) // 10,
+    }
+    detection = (torch.randn(64, 3, 8, 8), [{"boxes": torch.randn(5, 4)} for _ in range(64)])
+    with_ids = (torch.randn(64, 8), torch.arange(64), [f"post-{n}" for n in range(64)])
+
+    class Graph:  # an object of its own, whose tensors the cut cannot see
+        x = torch.randn(10, 8)
+
+    for batch in (graph, detection, with_ids, Graph()):
+        assert _first_rows(batch, 32) is None
+    short_with_ids = (torch.randn(32, 8), torch.arange(32), [f"post-{n}" for n in range(32)])
+    assert _first_rows(short_with_ids, 32) is short_with_ids  # nothing to cut: no note to make
+    steps_first = (torch.randn(50, 64, 8), torch.randn(50, 64))  # (time, samples, ...)
+    cut = _first_rows(steps_first, 32, dim=1)
+    assert cut[0].shape == (50, 32, 8) and cut[1].shape == (50, 32)
+    assert _first_rows(steps_first, 32, dim=None) is steps_first
 
 
 def test_importing_the_callbacks_does_not_import_torchtest2() -> None:

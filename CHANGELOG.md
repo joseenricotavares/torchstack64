@@ -4,6 +4,14 @@ What changed in each version, newest first. A pull request that bumps `version` 
 `pyproject.toml` adds the section of that version here. A change takes a line or two: what changed
 for the reader, not how it works.
 
+## 0.3.1
+
+- `ModelChecks` cuts the batch to `rows` only when every tensor in it has the same number of samples, on
+  `batch_dim=` when given. Any other batch (a graph, targets per image, ids beside the tensors) is checked
+  whole instead of broken into false failures, and the summary says so.
+- `ModelChecks` runs the task's steps in the fit's precision. fp16 is still checked in float32, because
+  torchtest2 runs the backward pass without the fit's gradient scaler.
+
 ## 0.3.0
 
 The package is now `torchstack64`, and its API changes; nothing it could do before is lost.
