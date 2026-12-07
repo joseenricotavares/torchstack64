@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torchstack64"
-version = "0.3.0"
+version = "0.3.1"
 description = "A small PyTorch training loop with callbacks and plots, plus the contract that packs and serves what it trains."
 readme = "README.md"
 license = "MIT"

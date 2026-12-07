@@ -12,8 +12,8 @@ from __future__ import annotations
 import dataclasses
 import logging
 import time
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from torchstack64.callbacks.base import Callback
@@ -35,6 +35,10 @@ _WITHOUT_PREDICTIONS = (
     "left out: output_varies and batch_independence, because the task's validation_step returns no "
     "predictions: its loss stood in for the outputs"
 )
+_WHOLE_BATCH = (
+    "the batch was checked whole: rows cuts only a batch of tensors that all have the same number of samples"
+)
+_IN_FLOAT32 = "checked in float32: the fit's float16 gradients need its scaler, which torchtest2 does not use"
 
 
 class ModelChecks(Callback):
@@ -46,16 +50,43 @@ class ModelChecks(Callback):
     `report.to_dict()`).
 
     It works with any task, through the task's own `training_step` and `validation_step`: the batch goes to
-    them whole, as the trainer drew it, and nothing else is asked of the task. `input_dependency` and
-    `initial_loss` are always left out, since a task says neither which part of a batch is the input nor
-    which loss the network's raw output feeds. A task with `train_epoch` passes no batch through the trainer,
-    and is not checked.
+    them as the trainer drew it, never split into inputs and targets, and nothing else is asked of the task.
+    `input_dependency` and `initial_loss` are always left out, since a task says neither which part of a
+    batch is the input nor which loss the network's raw output feeds. A task with `train_epoch` passes no
+    batch through the trainer, and is not checked.
 
-    - `rows`: the batch is cut to its first `rows` samples, at least 2, which the batch checks need.
+    The steps run under the fit's autocast, in its precision. In fp16 they run in float32 instead, since
+    float16 gradients need the fit's scaler, which torchtest2 does not use; the summary says so.
+
+    - `rows`: the batch is cut to its first `rows` samples, at least 2, which the batch checks need. Only a
+      batch the cut can be sure of is cut: tensors, in dicts, lists, tuples and dataclasses, that all have the
+      same length on the batch dimension. Any other batch (a graph, a list of targets per sample, ids) is
+      checked whole, and the summary says so.
     - `skip`: names of checks to leave out (`torchtest2.CHECKS`).
     - `stop=True`: a failed check asks the fit to stop, with the names of the failures as the reason.
     - `overfit_steps`: the steps `overfit_batch` may take, the slowest check; `0` leaves it out.
-    - Any other keyword goes to `torchtest2.check_model` as is: `output_shape=`, `output_range=`, `frozen=`...
+    - Any other keyword goes to `torchtest2.check_model` as is: `output_shape=`, `output_range=`, `frozen=`,
+      `batch_dim=` when the samples are not the first dimension (the cut follows it)...
+
+    Some sound designs fail a check; `skip=` leaves it out:
+
+    - `batch_independence`: a network that mixes the samples of a batch on purpose (a graph network whose
+      batch is its nodes, attention across the batch, BatchNorm without running statistics).
+    - `gradient_flow` and `params_change`: parameters that one batch does not train (the experts a mixture of
+      experts routes nothing to, a head used only in evaluation, a branch the task picks by step: every
+      check runs with the first batch's `ctx`).
+    - `frozen_params`: a moving-average teacher (BYOL, DINO, MoCo, mean teacher) kept with
+      `requires_grad=False` and updated by the task in `training_step`.
+    - `eval_determinism`, a warning: inference that is random on purpose (Monte Carlo dropout, sampling).
+    - `overfit_batch`, a warning: a loss whose floor is above a tenth of where it starts (label smoothing, a
+      KL or regularization term). It is also the slowest check, up to `overfit_steps` passes over the
+      batch: lower them for a large network.
+
+    torchtest2 puts back the parameters, buffers, optimizer state, gradients, train/eval flags and random
+    generators, so the fit starts where it would have without the checks. State that the model's own code
+    keeps outside its `state_dict` (a count of forward calls, a queue in a plain attribute) is not put back,
+    and moves on with every pass the checks make, up to a few hundred: keep it in buffers, as the best
+    epoch, checkpoints and bundles need too.
 
     It runs again in every fit and every trial of a search; a fit whose problems were all reported before, by
     this callback, is an INFO record instead of a warning. A resumed fit is not checked again. If torchtest2
@@ -103,6 +134,7 @@ class ModelChecks(Callback):
         self.seconds: float | None = None
         self._pending = False
         self._without_predictions = False
+        self._notes: list[str] = []  # what the summary adds about how this fit was checked
         self._reported: set[tuple[str, str]] = set()  # each problem is warned about once per callback
         self._fits_with_problems = 0
 
@@ -154,13 +186,31 @@ class ModelChecks(Callback):
     # -- the bridge: how torchtest2 sees the trainer and its task ----------------------------------------
 
     def _arguments(self, trainer: Trainer[Any], batch: Any, ctx: StepContext) -> dict[str, Any]:
-        """What `check_model` is given: the batch whole, the task's own steps, the optimizer of this fit."""
-        task = trainer.task
+        """What `check_model` is given: the batch, the task's own steps in the fit's precision, the optimizer
+        of this fit."""
+        task, runtime = trainer.task, trainer.runtime
+        assert runtime is not None  # set when the fit begins
         evaluating = dataclasses.replace(ctx, training=False)
         self._without_predictions = False
+        self._notes = []
+        inputs = _first_rows(batch, self.rows, self.options.get("batch_dim", 0))
+        if inputs is None:
+            inputs = batch
+            self._notes.append(_WHOLE_BATCH)
+        # torchtest2 runs the backward pass itself, without the fit's scaler: float16 is checked in float32
+        precision: Callable[[], AbstractContextManager[Any]] = runtime.autocast
+        if runtime.scaler is not None:
+            precision = nullcontext
+            self._notes.append(_IN_FLOAT32)
+
+        def loss(model: Any, whole: Any, targets: Any) -> Any:
+            with precision():
+                # a task with train_epoch never gets here: on_train_begin leaves it unchecked
+                return task.training_step(model, whole, ctx)  # type: ignore[union-attr]
 
         def outputs(model: Any, whole: Any) -> Any:
-            step = task.validation_step(model, whole, evaluating)
+            with precision():
+                step = task.validation_step(model, whole, evaluating)
             predictions = getattr(step, "preds", step)
             if predictions is None:  # a task that only reports a loss: the loss is what can be compared
                 self._without_predictions = True
@@ -168,11 +218,10 @@ class ModelChecks(Callback):
             return predictions
 
         return {
-            "inputs": _first_rows(batch, self.rows),
+            "inputs": inputs,
             "targets": None,
             "loss_fn": _loss_of,
-            # a task with train_epoch never gets here: on_train_begin leaves it unchecked
-            "forward_fn": lambda model, whole, targets: task.training_step(model, whole, ctx),  # type: ignore[union-attr]
+            "forward_fn": loss,
             "eval_forward_fn": outputs,
             "optimizer": trainer.optimization.optimizer if trainer.optimization is not None else None,
             "overfit_steps": self.overfit_steps,
@@ -185,14 +234,12 @@ class ModelChecks(Callback):
     def _tell(self, report: Any) -> None:
         problems = [result for result in report.results if result.status.name in _PROBLEMS]
         took = f"{self.seconds:.2f} s"
-        note = _WITHOUT_PREDICTIONS if self._without_predictions else None
+        notes = [*self._notes, *([_WITHOUT_PREDICTIONS] if self._without_predictions else [])]
         if not problems:
             text = (
                 f"model checks passed in {took}: {len(report.passed)} passed, {len(report.skipped)} skipped"
             )
-            if note:
-                text += "; " + note
-            logger.info(text)
+            logger.info("; ".join([text, *notes]))
             return
         found = {(result.name, result.status.name) for result in problems}
         earlier = self._fits_with_problems
@@ -215,8 +262,7 @@ class ModelChecks(Callback):
             "(the whole report is in this callback's `report`):"
         ]
         lines += [f"  {result.status.name} {result.name}: {_explained(result)}" for result in problems]
-        if note:
-            lines.append("  " + note)
+        lines += ["  " + note for note in notes]
         logger.warning("\n".join(lines))
 
 
@@ -253,37 +299,90 @@ def _scheduled_rates(optimizer: Any) -> Iterator[None]:
             group["lr"] = rate
 
 
-def _first_rows(value: Any, rows: int) -> Any:
-    """`value` with every tensor cut to its first `rows` samples, when the batch is longer than that.
+class _Unsure(Exception):
+    """A part of the batch that `_first_rows` cannot be sure how to cut."""
 
-    The structure (tuples, named tuples, lists, mappings) is kept; a short batch comes back as it is."""
+
+def _first_rows(value: Any, rows: int, dim: int | None = 0) -> Any:
+    """`value` with every tensor cut to its first `rows` samples on `dim`, or `None` when the cut cannot be
+    sure of the batch, which is then checked whole.
+
+    The cut is sure of a batch of tensors, in the dicts, lists, tuples (named ones too) and dataclasses the
+    trainer moves to the device, when every tensor that has the dimension `dim` has the same length there:
+    that length is the number of samples. Anything else may hold the samples where the cut cannot see them,
+    and cutting it would break the batch: a graph's edges would point at nodes cut away, and a list of
+    targets per sample, of ids or of strings would keep its length. The structure is kept. A batch in which
+    no tensor is longer than `rows`, or without a batch dimension (`dim=None`), comes back as it is: there is
+    nothing to cut.
+    """
     import torch
 
-    def size(item: Any) -> int | None:
+    if dim is None:
+        return value
+    axis = dim
+    lengths: set[int] = set()
+    unsure = False
+
+    def measure(item: Any) -> None:
+        nonlocal unsure
         if isinstance(item, torch.Tensor):
-            return int(item.shape[0]) if item.ndim else None
-        children = (
-            item.values() if isinstance(item, Mapping) else item if isinstance(item, tuple | list) else ()
-        )
-        for child in children:
-            found = size(child)
-            if found is not None:
-                return found
-        return None
+            if not item.ndim:  # a scalar holds no samples
+                return
+            if -item.ndim <= axis < item.ndim:
+                lengths.add(int(item.shape[axis]))
+            else:
+                unsure = True
+        elif item is not None:
+            try:
+                parts = _parts(item)
+            except _Unsure:
+                unsure = True
+                return
+            for part in parts:
+                measure(part)
 
     def cut(item: Any) -> Any:
         if isinstance(item, torch.Tensor):
-            return item[:rows] if item.ndim else item
-        if isinstance(item, Mapping):
-            return {key: cut(child) for key, child in item.items()}
-        if isinstance(item, tuple) and hasattr(item, "_fields"):
-            return type(item)(*(cut(child) for child in item))
-        if isinstance(item, tuple | list):
-            return type(item)(cut(child) for child in item)
-        return item
+            return item.narrow(axis, 0, rows) if item.ndim else item
+        if item is None:
+            return None
+        return _rebuilt(item, [cut(part) for part in _parts(item)])
 
-    found = size(value)
-    return cut(value) if found is not None and found > rows else value
+    measure(value)
+    if max(lengths, default=0) <= rows and (lengths or not unsure):
+        return value  # short, or nothing in it holds samples
+    if unsure or len(lengths) > 1:
+        return None
+    try:
+        return cut(value)
+    except _Unsure:
+        return None
+
+
+def _parts(item: Any) -> list[Any]:
+    """The parts of a container the trainer walks, in order; `_Unsure` for any other value."""
+    if dataclasses.is_dataclass(item) and not isinstance(item, type):
+        return [getattr(item, field.name) for field in dataclasses.fields(item) if field.init]
+    if isinstance(item, tuple | list):
+        return list(item)
+    if isinstance(item, Mapping):
+        return list(item.values())
+    raise _Unsure
+
+
+def _rebuilt(item: Any, parts: list[Any]) -> Any:
+    """`item` again, with `parts` in place of its own, rebuilt as the trainer rebuilt it on the device."""
+    if dataclasses.is_dataclass(item) and not isinstance(item, type):
+        names = [field.name for field in dataclasses.fields(item) if field.init]
+        return dataclasses.replace(item, **dict(zip(names, parts, strict=True)))
+    if isinstance(item, tuple):
+        return type(item)(*parts) if hasattr(item, "_fields") else tuple(parts)
+    if isinstance(item, list):
+        return parts
+    try:  # a mapping keeps its type, as a tokenizer's BatchEncoding does
+        return type(item)(dict(zip(item.keys(), parts, strict=True)))
+    except TypeError as error:
+        raise _Unsure from error
 
 
 def _loss_of(outputs: Any) -> Any:
