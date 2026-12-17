@@ -16,6 +16,7 @@ class RichProgress(Callback):
     """Shows, after each epoch, the losses, the monitored value, the best epoch, the patience, the
     learning rate and the epoch's duration. With `steps=True` it also shows a bar of the optimization steps
     inside the epoch, reading the loss only every `every_n_steps` steps (each read waits for the GPU).
+    When the fit ends, the live panel goes and the last one is printed, once, in a terminal and in a notebook.
     """
 
     def __init__(
@@ -53,7 +54,9 @@ class RichProgress(Callback):
                 TimeElapsedColumn(),
             )
             self._task_id = self._bar.add_task("epoch", total=None, loss="-")
-        self.live = Live(console=self.console, refresh_per_second=self.refresh_per_second)
+        # Transient: kept, the live panel would stay above the one printed at the end (in a notebook, as a
+        # widget that a saved notebook cannot show).
+        self.live = Live(console=self.console, refresh_per_second=self.refresh_per_second, transient=True)
         self.live.start()
 
     def on_epoch_begin(self, trainer: Trainer[Any], epoch: int) -> None:

@@ -3,6 +3,7 @@ and `HistoryPlot` draws them when a fit ends."""
 
 from __future__ import annotations
 
+import io
 import logging
 import sys
 import tempfile
@@ -23,7 +24,11 @@ logger = logging.getLogger(__name__)
 
 
 class HistoryPlot(Callback):
-    """Draws the training and validation losses and the monitored metric, epoch by epoch."""
+    """Draws the training and validation losses and the monitored metric, epoch by epoch.
+
+    In a notebook the curves show in the cell when the fit ends (`display="auto"`); `display=True` shows
+    them wherever IPython can, and `False` never. The figure is also kept in `.figure`.
+    """
 
     def __init__(
         self,
@@ -32,7 +37,7 @@ class HistoryPlot(Callback):
         metrics: Sequence[str] | None = None,
         log_to_mlflow: bool | Literal["auto"] = "auto",
         on_figure: Callable[[Figure], None] | None = None,
-        display: bool = False,
+        display: bool | Literal["auto"] = "auto",
         title: str = "Training History",
         dpi: int = 150,
     ) -> None:
@@ -58,7 +63,7 @@ class HistoryPlot(Callback):
         self.figure = figure
         if self.on_figure is not None:
             self.on_figure(figure)
-        if self.display:
+        if self.display is True or (self.display == "auto" and _in_a_notebook()):
             _show(figure)
         if self.save_dir is not None:
             self.save_dir.mkdir(parents=True, exist_ok=True)
@@ -92,13 +97,24 @@ class HistoryPlot(Callback):
             mlflow.log_artifacts(folder, artifact_path="plots")
 
 
+def _in_a_notebook() -> bool:
+    """Whether this runs in a notebook's kernel (Jupyter, VS Code), where a cell can show an image."""
+    ipython = sys.modules.get("IPython")
+    shell = ipython.get_ipython() if ipython is not None else None
+    return getattr(shell, "kernel", None) is not None
+
+
 def _show(figure: Figure) -> None:
+    """The figure as a PNG image in the cell. IPython has no image of its own for a figure drawn without
+    `pyplot`, unless the notebook turned matplotlib's inline backend on."""
     try:
-        from IPython.display import display
+        from IPython.display import Image, display
     except ImportError:
         warn_once(logger, "HistoryPlot(display=True) needs IPython (a notebook); the figure is in .figure")
         return
-    display(figure)
+    image = io.BytesIO()
+    figure.savefig(image, format="png", bbox_inches="tight")
+    display(Image(image.getvalue()))
 
 
 def training_curves(
@@ -112,7 +128,7 @@ def training_curves(
 
     `history` is a `TrainingHistory` (or a list of per-epoch dicts). Without `metrics`, every validation
     column other than the loss is drawn. The figure is built with `matplotlib.figure.Figure`, so it never
-    changes pyplot's backend or list of open figures; in a notebook, a cell that ends with it shows it.
+    changes pyplot's backend or list of open figures; `HistoryPlot` shows it in a notebook as an image.
     """
     require("matplotlib", extra="plots", purpose="training_curves")
     from matplotlib.figure import Figure
