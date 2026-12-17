@@ -177,8 +177,9 @@ class FakeConsole:
 
 
 class FakeLive:
-    def __init__(self, console: FakeConsole, refresh_per_second: int) -> None:
+    def __init__(self, console: FakeConsole, refresh_per_second: int, transient: bool = False) -> None:
         self.console = console
+        self.transient = transient
         self.events: list[tuple[Any, ...]] = []
 
     def start(self) -> None:

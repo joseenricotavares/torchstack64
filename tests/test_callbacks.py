@@ -1,6 +1,7 @@
 import functools
 import io
 import sys
+import types
 
 import pytest
 import torch
@@ -204,6 +205,7 @@ def test_the_panel_shows_the_epoch_losses_best_patience_rate_and_time() -> None:
     assert rows["Best Epoch"] == "1" and rows["Patience"] == "1/5" and rows["LR"] == "1"
     assert rows["Time"].endswith("s")
     assert progress.live.events[0] == ("start",) and progress.live.events[-1] == ("stop",)
+    assert progress.live.transient  # the live panel goes, and only the last one stays
     assert progress.console.printed == [progress.last_table]
 
 
@@ -276,6 +278,23 @@ def test_the_plot_skips_mlflow_without_a_run(fake_mlflow, caplog) -> None:
     assert fake_mlflow.of("log_artifacts") == [] and "no run is active" in caplog.text
     run([HistoryPlot(log_to_mlflow="auto")])
     assert fake_mlflow.calls == []
+
+
+def test_the_plot_shows_as_an_image_in_a_notebook_and_not_in_a_script(monkeypatch) -> None:
+    pytest.importorskip("matplotlib")
+    ipython = pytest.importorskip("IPython")
+    from IPython import display as ipython_display
+
+    shown = []
+    monkeypatch.setattr(ipython_display, "display", shown.append)
+    run([HistoryPlot(log_to_mlflow=False)])  # a script, with no kernel
+    assert shown == []
+    run([HistoryPlot(log_to_mlflow=False, display=True)])
+    monkeypatch.setattr(ipython, "get_ipython", lambda: types.SimpleNamespace(kernel=object()))
+    run([HistoryPlot(log_to_mlflow=False)])  # a notebook's kernel
+    run([HistoryPlot(log_to_mlflow=False, display=False)])
+    assert len(shown) == 2
+    assert all(image.data.startswith(b"\x89PNG") for image in shown)  # an image, even without pyplot
 
 
 def test_the_plot_without_matplotlib_says_what_to_install(monkeypatch) -> None:

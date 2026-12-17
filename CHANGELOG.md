@@ -4,6 +4,13 @@ What changed in each version, newest first. A pull request that bumps `version` 
 `pyproject.toml` adds the section of that version here. A change takes a line or two: what changed
 for the reader, not how it works.
 
+## 0.3.2
+
+- In a notebook, `HistoryPlot` shows the training curves in the cell when the fit ends, `default_stack()`
+  included, with nothing to turn on: `display` is now `"auto"`. The figure goes as an image; before, a
+  notebook without matplotlib's inline backend showed it as a line of text.
+- `RichProgress` prints its last panel once when the fit ends: the live one no longer stays above it.
+
 ## 0.3.1
 
 - `ModelChecks` cuts the batch to `rows` only when every tensor in it has the same number of samples, on
